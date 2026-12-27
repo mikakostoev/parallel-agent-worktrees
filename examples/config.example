@@ -1,0 +1,3 @@
+# Copy to $COORD_ROOT/config
+repo=acme/project
+base=main
