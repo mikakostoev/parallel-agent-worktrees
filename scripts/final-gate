@@ -1,0 +1,170 @@
+#!/bin/sh
+# Merge every shipped branch into one scratch worktree and run the full gate once.
+# Never pushes and never merges into the base branch.
+set -eu
+
+ROOT=${COORD_ROOT:?set COORD_ROOT to the bus directory (outside every worktree)}
+REPO=${REPO_DIR:-$PWD}
+KEEP=${KEEP:-0}
+KEEP_ON_FAIL=${KEEP_ON_FAIL:-0}
+FETCH=${FETCH:-0}
+BASE=""
+BRANCHES=""
+
+usage() {
+  cat <<'EOF'
+usage: final-gate [-C <repo>] [-b <base>] [-f] [-k] [branch ...]
+
+  -C <repo>   repository to work in (default: $REPO_DIR or $PWD)
+  -b <base>   base branch (default: base= from $COORD_ROOT/config, else main)
+  -f          run `git fetch --all --prune` first
+  -k          keep the scratch worktree even on success
+  branch...   branches to merge; default: branches recorded by `coord ship`
+
+Gate command: $COORD_ROOT/gate.sh if present, else $GATE_CMD.
+Output is saved to $COORD_ROOT/gate.log.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) REPO=$2; shift 2 ;;
+    -b) BASE=$2; shift 2 ;;
+    -f) FETCH=1; shift ;;
+    -k) KEEP=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while [ $# -gt 0 ]; do BRANCHES="$BRANCHES $1"; shift; done ;;
+    -*) echo "final-gate: unknown option $1" >&2; exit 2 ;;
+    *) BRANCHES="$BRANCHES $1"; shift ;;
+  esac
+done
+
+cfg() { # cfg <key> [default]
+  v=$(sed -n "s/^$1=//p" "$ROOT/config" 2>/dev/null || true)
+  v=$(printf '%s\n' "$v" | tail -n 1)
+  if [ -n "$v" ]; then printf '%s\n' "$v"; else printf '%s\n' "${2:-}"; fi
+}
+
+[ -n "$BASE" ] || BASE=$(cfg base main)
+[ -n "$BASE" ] || BASE=main
+
+resolve_ref() {
+  if git -C "$REPO" rev-parse --verify --quiet "origin/$1" >/dev/null 2>&1; then
+    printf 'origin/%s\n' "$1"
+  elif git -C "$REPO" rev-parse --verify --quiet "$1" >/dev/null 2>&1; then
+    printf '%s\n' "$1"
+  else
+    printf '\n'
+  fi
+}
+
+lock() {
+  i=0
+  while ! mkdir "$ROOT/.lock" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -gt 300 ] && { echo "final-gate: lock timeout" >&2; return 1; }
+    sleep 0.1
+  done
+}
+unlock() { rmdir "$ROOT/.lock" 2>/dev/null || true; }
+board_append() {
+  lock
+  printf '%s\n' "$1" >>"$ROOT/board.md"
+  unlock
+}
+
+[ -d "$REPO/.git" ] || [ -f "$REPO/.git" ] || {
+  echo "final-gate: $REPO is not a git repository (use -C or REPO_DIR)" >&2; exit 2; }
+
+if [ "$FETCH" = 1 ]; then
+  git -C "$REPO" fetch --all --prune
+fi
+
+if [ -z "$BRANCHES" ]; then
+  if [ -d "$ROOT/shipped" ]; then
+    for f in "$ROOT"/shipped/*; do
+      [ -f "$f" ] || continue
+      b=$(sed -n 's/^branch=//p' "$f" | tail -n 1)
+      [ -n "$b" ] || continue
+      [ "$b" = unknown ] && continue
+      BRANCHES="$BRANCHES $b"
+    done
+  fi
+fi
+[ -n "$BRANCHES" ] || {
+  echo "final-gate: no branches: pass them or run 'coord ship' first" >&2; exit 2; }
+
+base_ref=$(resolve_ref "$BASE")
+[ -n "$base_ref" ] || {
+  echo "final-gate: base '$BASE' not found in $REPO (try -f to fetch)" >&2; exit 1; }
+
+WT_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/coord-gate.XXXXXX")
+WT="$WT_ROOT/tree"
+cleanup() {
+  rc=$?
+  trap - 0
+  keep=0
+  [ "$KEEP" = 1 ] && keep=1
+  [ "$rc" -ne 0 ] && [ "$KEEP_ON_FAIL" = 1 ] && keep=1
+  if [ "$keep" = 1 ]; then
+    echo "final-gate: worktree kept at $WT" >&2
+  else
+    git -C "$REPO" worktree remove --force "$WT" >/dev/null 2>&1 || rm -rf "$WT_ROOT"
+  fi
+  exit "$rc"
+}
+trap cleanup 0
+
+git -C "$REPO" worktree add --detach "$WT" "$base_ref" >/dev/null 2>&1 || {
+  echo "final-gate: could not create worktree at $WT from $base_ref" >&2; exit 1; }
+
+merged=""
+for br in $BRANCHES; do
+  ref=$(resolve_ref "$br")
+  if [ -z "$ref" ]; then
+    echo "final-gate: branch '$br' not found in $REPO" >&2
+    board_append "- GATE [$(date -u +%Y-%m-%dT%H:%M:%SZ)] base=$BASE branches=$merged failed=missing:$br"
+    exit 1
+  fi
+  if git -C "$WT" merge --no-edit -m "final-gate: merge $br" "$ref" >/dev/null 2>&1; then
+    merged="${merged:+$merged }$br"
+    echo "merged $br ($ref)"
+  else
+    echo "CONFLICT merging $br ($ref)" >&2
+    git -C "$WT" diff --name-only --diff-filter=U 2>/dev/null | sed 's/^/  conflict: /' >&2 || true
+    git -C "$WT" merge --abort >/dev/null 2>&1 || true
+    board_append "- GATE [$(date -u +%Y-%m-%dT%H:%M:%SZ)] base=$BASE merged=[$merged] failed=conflict:$br"
+    exit 1
+  fi
+done
+
+GATE_SH="$ROOT/gate.sh"
+if [ -f "$GATE_SH" ]; then
+  GATE_CMD="sh \"$GATE_SH\""
+elif [ -n "${GATE_CMD:-}" ]; then
+  :
+else
+  echo "final-gate: no $ROOT/gate.sh and GATE_CMD is unset" >&2
+  board_append "- GATE [$(date -u +%Y-%m-%dT%H:%M:%SZ)] base=$BASE merged=[$merged] failed=no-gate-command"
+  exit 2
+fi
+
+log="$ROOT/gate.log"
+{
+  printf '== final-gate %s base=%s branches=[%s]\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BASE" "$merged"
+  printf '== gate: %s (cwd %s)\n' "$GATE_CMD" "$WT"
+} >"$log"
+if ( cd "$WT" && sh -c "$GATE_CMD" ) >>"$log" 2>&1; then
+  rc=0
+else
+  rc=$?
+fi
+cat "$log"
+
+if [ "$rc" -eq 0 ]; then
+  echo "GATE OK: $(printf '%s' "$merged" | wc -w | tr -d ' ') branch(es) merged, log $log"
+else
+  echo "GATE FAILED rc=$rc, log $log" >&2
+fi
+board_append "- GATE [$(date -u +%Y-%m-%dT%H:%M:%SZ)] base=$BASE merged=[$merged] rc=$rc log=$log"
+exit "$rc"

@@ -1,0 +1,9 @@
+# Ownership table, machine-readable source for `coord check-own` and `coord status`.
+# agent<TAB>branch<TAB>comma-separated globs relative to repo root
+# Comment lines and blank lines are ignored. Keep in sync with board.md.
+#
+# * matches within one path segment, ** crosses segments, ? matches one char.
+# Example (replace with your wave):
+agent-1	rust/01-parser	crates/parser/**,tests/parser/**
+agent-2	rust/02-store	crates/store/**
+a6	rust/06-integration	Cargo.lock,crates/**

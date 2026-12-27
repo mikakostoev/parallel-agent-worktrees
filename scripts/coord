@@ -1,0 +1,361 @@
+#!/bin/sh
+# Shared message bus for the Rakazo Rust migration agents.
+# Lives outside every worktree so all agents see the same state.
+set -eu
+
+ROOT=${COORD_ROOT:?set COORD_ROOT to a directory outside every worktree, for example ~/.t3/coord/<project>-wave1}
+BOARD="$ROOT/board.md"
+NOW() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# mkdir-based lock; works on macOS and Linux, no flock needed.
+lock() {
+  i=0
+  while ! mkdir "$ROOT/.lock" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -gt 300 ] && { echo "coord: lock timeout" >&2; return 1; }
+    sleep 0.1
+  done
+}
+unlock() { rmdir "$ROOT/.lock" 2>/dev/null || true; }
+
+append() { # append <file> <line>
+  lock
+  printf '%s\n' "$2" >>"$1"
+  unlock
+}
+
+cfg() { # cfg <key> [default]
+  v=$(sed -n "s/^$1=//p" "$ROOT/config" 2>/dev/null || true)
+  v=$(printf '%s\n' "$v" | tail -n 1)
+  if [ -n "$v" ]; then printf '%s\n' "$v"; else printf '%s\n' "${2:-}"; fi
+}
+
+owner_row() { # owner_row <agent> -> matching owners.tsv line or empty
+  [ -f "$ROOT/owners.tsv" ] || return 0
+  awk -F '\t' -v a="$1" '$1==a && $1 !~ /^#/ {print; exit}' "$ROOT/owners.tsv"
+}
+
+owner_branch() { owner_row "$1" | cut -f2; }
+
+usage() {
+  cat <<'EOF'
+coord commands:
+  board                          print the shared board
+  status                         claims + last board entries
+  post <from> <to|all> <text>    send a message to an agent inbox (or everyone)
+  read <agent>                   print and archive your inbox
+  decide <agent> <text>          append a DECISION to the board
+  question <agent> <topic> <text> open a question thread
+  answer <agent> <topic> <text>   answer a question thread
+  show <topic>                   print question + answers for a topic
+  claim <agent> <topic>          atomically claim an ownership topic
+  release <agent> <topic>        release a claim you own
+  waitfor <topic> [seconds]      block until a topic is claimed (default 600s)
+  owners                         list claims
+  ship <agent> <url> <sha> [branch]
+                                 validate a PR (repo/base/head) and record it
+  check-own <agent> <pr-url|number|branch>
+                                 verify PR touched files match owners.tsv
+EOF
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] || { usage; exit 2; }
+shift || true
+
+case "$cmd" in
+board)
+  cat "$BOARD"
+  ;;
+status)
+  echo "== board tail"
+  tail -n 25 "$BOARD"
+  echo
+  echo "== claims"
+  for d in "$ROOT"/claims/*; do
+    [ -d "$d" ] || continue
+    printf '%-28s %s\n' "$(basename "$d")" "$(cat "$d/owner" 2>/dev/null || echo '?')"
+  done
+  echo
+  echo "== ships"
+  {
+    if [ -f "$ROOT/owners.tsv" ]; then
+      awk -F '\t' '$1 !~ /^#/ && NF >= 2 && $1 != "" {print $1}' "$ROOT/owners.tsv"
+    fi
+    if [ -d "$ROOT/shipped" ]; then
+      for f in "$ROOT"/shipped/*; do
+        [ -f "$f" ] || continue
+        basename "$f"
+      done
+    fi
+  } | awk 'NF && !seen[$0]++' | while IFS= read -r a; do
+    f="$ROOT/shipped/$a"
+    if [ -f "$f" ]; then
+      v=$(sed -n 's/^validation=//p' "$f" | tail -n 1)
+      u=$(sed -n 's/^url=//p' "$f" | tail -n 1)
+      s=$(sed -n 's/^sha=//p' "$f" | tail -n 1)
+      b=$(sed -n 's/^branch=//p' "$f" | tail -n 1)
+      printf '%-16s SHIPPED  %s  head %s  branch %s  [%s]\n' "$a" "$u" "$s" "$b" "${v:-?}"
+    else
+      printf '%-16s PENDING  (no coord ship yet)\n' "$a"
+    fi
+  done
+  ;;
+owners)
+  for d in "$ROOT"/claims/*; do
+    [ -d "$d" ] || continue
+    printf '%-28s %s\n' "$(basename "$d")" "$(cat "$d/owner" 2>/dev/null || echo '?')"
+  done
+  ;;
+post)
+  from=$1; to=$2; shift 2
+  line="- [$(NOW)] from $from: $*"
+  if [ "$to" = all ]; then
+    for f in "$ROOT"/inbox/*.md; do append "$f" "$line"; done
+  else
+    append "$ROOT/inbox/$to.md" "$line"
+  fi
+  echo "posted to $to"
+  ;;
+read)
+  agent=$1
+  f="$ROOT/inbox/$agent.md"
+  if [ ! -s "$f" ]; then echo "(inbox empty)"; exit 0; fi
+  cat "$f"
+  lock
+  mv "$f" "$ROOT/inbox/$agent.read.$(date -u +%s).md"
+  : >"$f"
+  unlock
+  ;;
+ship)
+  agent=${1:-}; url=${2:-}; sha=${3:-}; branch=${4:-}
+  [ -n "$agent" ] && [ -n "$url" ] && [ -n "$sha" ] || {
+    echo "coord: usage: ship <agent> <url> <sha> [branch]" >&2; exit 2; }
+  pr_repo=$(printf '%s' "$url" | sed -n 's|^https://github\.com/\([^/]*/[^/]*\)/pull/[0-9][0-9]*.*$|\1|p')
+  [ -n "$pr_repo" ] || { echo "coord: ship: not a GitHub PR URL: $url" >&2; exit 1; }
+  sha_l=$(printf '%s' "$sha" | tr 'A-Z' 'a-z')
+  case "$sha_l" in
+    "") echo "coord: ship: empty sha" >&2; exit 1 ;;
+    *[!0-9a-f]*) echo "coord: ship: '$sha' is not a hex commit sha" >&2; exit 1 ;;
+  esac
+  [ ${#sha_l} -ge 7 ] && [ ${#sha_l} -le 40 ] || {
+    echo "coord: ship: '$sha' must be 7-40 hex chars" >&2; exit 1; }
+
+  want_repo=$(cfg repo)
+  want_base=$(cfg base)
+  if [ -n "$want_repo" ] && [ "$pr_repo" != "$want_repo" ]; then
+    echo "coord: ship: PR is in $pr_repo but config says repo=$want_repo" >&2; exit 1
+  fi
+
+  validation=offline
+  b_base=""; b_head=""; b_oid=""; b_repo=""
+  if command -v gh >/dev/null 2>&1; then
+    info=$(gh pr view "$url" --json baseRefName,headRefName,headRefOid,baseRepository --jq '[.baseRefName, .headRefName, .headRefOid, .baseRepository.nameWithOwner] | join("\t")' 2>/dev/null) || info=""
+    if [ -n "$info" ]; then
+      b_base=$(printf '%s' "$info" | cut -f1)
+      b_head=$(printf '%s' "$info" | cut -f2)
+      b_oid=$(printf '%s' "$info" | cut -f3)
+      b_repo=$(printf '%s' "$info" | cut -f4)
+      if [ -n "$want_base" ] && [ "$b_base" != "$want_base" ]; then
+        echo "coord: ship: PR base is '$b_base' but config says base=$want_base" >&2; exit 1
+      fi
+      if [ -n "$b_repo" ] && [ "$b_repo" != "$pr_repo" ]; then
+        echo "coord: ship: PR base repository is '$b_repo' but URL says $pr_repo" >&2; exit 1
+      fi
+      oid_l=$(printf '%s' "$b_oid" | tr 'A-Z' 'a-z')
+      case "$oid_l" in
+        "$sha_l"*) ;;
+        *) echo "coord: ship: PR head is '$b_oid' but given sha is '$sha'" >&2; exit 1 ;;
+      esac
+      validation=ok
+      [ -n "$branch" ] || branch="$b_head"
+    fi
+  fi
+  if [ -z "$branch" ]; then branch=$(owner_branch "$agent"); fi
+  [ -n "$branch" ] || branch=unknown
+
+  mkdir -p "$ROOT/shipped"
+  f="$ROOT/shipped/$agent"
+  lock
+  {
+    printf 'agent=%s\n' "$agent"
+    printf 'branch=%s\n' "$branch"
+    printf 'url=%s\n' "$url"
+    printf 'sha=%s\n' "$sha"
+    printf 'repo=%s\n' "$pr_repo"
+    printf 'base=%s\n' "${b_base:-$want_base}"
+    printf 'validation=%s\n' "$validation"
+    printf 'at=%s\n' "$(NOW)"
+  } >"$f"
+  unlock
+  append "$BOARD" "- SHIP [$(NOW)] $agent $url head $sha branch $branch validation=$validation"
+  if [ "$validation" = ok ]; then
+    echo "shipped $agent: $url head $sha branch $branch (validated)"
+  else
+    echo "shipped $agent: $url head $sha branch $branch (UNVERIFIED: gh unavailable or PR unreadable)" >&2
+  fi
+  ;;
+
+check-own)
+  agent=${1:-}; pr=${2:-}
+  [ -n "$agent" ] && [ -n "$pr" ] || {
+    echo "coord: usage: check-own <agent> <pr-url|number|branch>" >&2; exit 2; }
+  [ -f "$ROOT/owners.tsv" ] || { echo "coord: no owners file at $ROOT/owners.tsv" >&2; exit 1; }
+  row=$(owner_row "$agent")
+  [ -n "$row" ] || { echo "coord: agent '$agent' is not listed in $ROOT/owners.tsv" >&2; exit 1; }
+  base=$(cfg base main)
+  repo=$(cfg repo)
+  repo_dir=${REPO_DIR:-$PWD}
+  files_tmp=$(mktemp "${TMPDIR:-/tmp}/coord-files.XXXXXX")
+  out_tmp=$(mktemp "${TMPDIR:-/tmp}/coord-own.XXXXXX")
+  trap 'rm -f "$files_tmp" "$out_tmp"' 0
+  case "$pr" in
+    https://github.com/*/pull/*)
+      command -v gh >/dev/null 2>&1 || { echo "coord: gh needed to inspect $pr" >&2; exit 1; }
+      gh pr view "$pr" --json files --jq '.files[].path' >"$files_tmp" 2>/dev/null || {
+        echo "coord: gh could not read $pr (auth/network?)" >&2; exit 1; }
+      src="gh:$pr"
+      ;;
+    *[!0-9]*)
+      base_ref="origin/$base"
+      git -C "$repo_dir" rev-parse --verify --quiet "$base_ref" >/dev/null || base_ref="$base"
+      git -C "$repo_dir" rev-parse --verify --quiet "$base_ref" >/dev/null || {
+        echo "coord: base ref '$base' not found in $repo_dir (set REPO_DIR or run in repo)" >&2; exit 1; }
+      branch_ref="$pr"
+      if ! git -C "$repo_dir" rev-parse --verify --quiet "$branch_ref" >/dev/null; then
+        if git -C "$repo_dir" rev-parse --verify --quiet "origin/$pr" >/dev/null; then
+          branch_ref="origin/$pr"
+        else
+          echo "coord: ref '$pr' not found in $repo_dir" >&2; exit 1
+        fi
+      fi
+      git -C "$repo_dir" diff --name-only "$base_ref...$branch_ref" >"$files_tmp" 2>/dev/null || {
+        echo "coord: git diff failed ($base_ref...$branch_ref); fetch/merge-base missing?" >&2; exit 1; }
+      src="git:$base_ref...$branch_ref"
+      ;;
+    *)
+      [ -n "$repo" ] || { echo "coord: set repo=<owner/repo> in $ROOT/config to look up PR #$pr" >&2; exit 1; }
+      command -v gh >/dev/null 2>&1 || { echo "coord: gh needed to inspect PR #$pr" >&2; exit 1; }
+      gh pr view "$pr" --repo "$repo" --json files --jq '.files[].path' >"$files_tmp" 2>/dev/null || {
+        echo "coord: gh could not read PR #$pr in $repo (auth/network?)" >&2; exit 1; }
+      src="gh:$repo#$pr"
+      ;;
+  esac
+  [ -s "$files_tmp" ] || echo "coord: note: no changed files reported for $pr" >&2
+
+  if awk -v me="$agent" -v src="$src" -F '\t' '
+    function globre(g,   re,i,c,n) {
+      re=""
+      n=length(g)
+      for (i=1; i<=n; i++) {
+        c=substr(g,i,1)
+        if (c=="*") {
+          if (substr(g,i+1,1)=="*") { re=re".*"; i++ } else re=re"[^/]*"
+        } else if (c=="?") { re=re"[^/]" }
+        else if (index(".^$+(){}[]|\\", c)>0) { re=re"\\"c }
+        else re=re c
+      }
+      return "^" re "$"
+    }
+    FNR==NR {
+      if ($0 ~ /^#/ || NF < 3 || $1 == "") next
+      n=split($3, arr, ",")
+      for (i=1;i<=n;i++) {
+        g=arr[i]; gsub(/^[ \t]+|[ \t]+$/, "", g)
+        if (g=="") continue
+        pc++; pats[pc]=g; ownr[pc]=$1; regs[pc]=globre(g)
+      }
+      next
+    }
+    { f[++fc]=$0 }
+    END {
+      bad=0; ok=0
+      for (i=1; i<=fc; i++) {
+        line=f[i]; mine=0; others=""
+        for (p=1; p<=pc; p++) {
+          if (line ~ regs[p]) {
+            if (ownr[p]==me) mine=1
+            else if (others=="" || index(others, ownr[p])==0) others=others (others==""?"":", ") ownr[p]
+          }
+        }
+        if (mine) { ok++; printf "ok         %s\n", line }
+        else {
+          bad++
+          if (others=="") printf "VIOLATION  %s (no owner)\n", line
+          else printf "VIOLATION  %s (owned by %s)\n", line, others
+        }
+      }
+      printf "SUMMARY    agent=%s files=%d ok=%d violations=%d src=%s\n", me, fc, ok, bad, src
+      exit (bad>0)
+    }
+  ' "$ROOT/owners.tsv" "$files_tmp" >"$out_tmp"; then rc=0; else rc=$?; fi
+  cat "$out_tmp"
+  append "$BOARD" "- CHECK-OWN [$(NOW)] $agent $src rc=$rc $(tail -n 1 "$out_tmp")"
+  exit "$rc"
+  ;;
+
+decide)
+  agent=$1; shift
+  append "$BOARD" "- DECISION [$(NOW)] $agent: $*"
+  echo "recorded"
+  ;;
+question)
+  agent=$1; topic=$2; shift 2
+  f="$ROOT/answers/$topic.md"
+  lock
+  { printf '# %s\n\n- [%s] QUESTION %s: %s\n' "$topic" "$(NOW)" "$agent" "$*" >>"$f"; } 2>/dev/null || true
+  unlock
+  append "$BOARD" "- QUESTION [$(NOW)] $agent ($topic): $*"
+  echo "asked in $f"
+  ;;
+answer)
+  agent=$1; topic=$2; shift 2
+  f="$ROOT/answers/$topic.md"
+  [ -f "$f" ] || { echo "coord: no such topic $topic" >&2; exit 1; }
+  append "$f" "- [$(NOW)] ANSWER $agent: $*"
+  append "$BOARD" "- ANSWER [$(NOW)] $agent ($topic): $*"
+  echo "answered in $f"
+  ;;
+show)
+  topic=$1
+  f="$ROOT/answers/$topic.md"
+  [ -f "$f" ] || { echo "(no topic $topic)"; exit 0; }
+  cat "$f"
+  ;;
+claim)
+  agent=$1; topic=$2
+  if mkdir "$ROOT/claims/$topic" 2>/dev/null; then
+    printf '%s\n' "$agent" >"$ROOT/claims/$topic/owner"
+    append "$BOARD" "- CLAIM [$(NOW)] $agent took $topic"
+    echo "CLAIMED $topic by $agent"
+  else
+    echo "TAKEN $topic by $(cat "$ROOT/claims/$topic/owner" 2>/dev/null || echo '?')"
+    exit 1
+  fi
+  ;;
+release)
+  agent=$1; topic=$2
+  if [ "$(cat "$ROOT/claims/$topic/owner" 2>/dev/null || echo '')" = "$agent" ]; then
+    rm -rf "$ROOT/claims/$topic"
+    append "$BOARD" "- RELEASE [$(NOW)] $agent released $topic"
+    echo "released $topic"
+  else
+    echo "coord: $agent does not own $topic" >&2
+    exit 1
+  fi
+  ;;
+waitfor)
+  topic=$1; limit=${2:-600}
+  i=0
+  while [ ! -d "$ROOT/claims/$topic" ]; do
+    i=$((i + 1))
+    [ "$i" -gt "$limit" ] && { echo "coord: timeout waiting for $topic" >&2; exit 1; }
+    sleep 1
+  done
+  echo "OWNER $(cat "$ROOT/claims/$topic/owner" 2>/dev/null || echo '?')"
+  ;;
+*)
+  usage
+  exit 2
+  ;;
+esac
